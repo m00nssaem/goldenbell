@@ -2069,7 +2069,7 @@ function renderGoogleSetup() {
       } catch (err) {
         console.error(err);
         submitting = false;
-        joinErr = err.code === "permission-denied" ? "합류할 수 없어요. 코드가 맞는지, 기간이 지나지 않았는지 확인해주세요." : authErrorMessage(err);
+        joinErr = (err.code === "permission-denied" ? "합류할 수 없어요. 코드가 맞는지, 기간이 지나지 않았는지 확인해주세요." : authErrorMessage(err)) + ` [${err.code || err.message}]`;
         paint();
       }
     };
@@ -2096,7 +2096,7 @@ function renderGoogleSetup() {
       } catch (err) {
         console.error(err);
         submitting = false;
-        errMsg = err.code === "permission-denied" ? "가입 코드가 올바르지 않습니다." : authErrorMessage(err);
+        errMsg = err.code === "permission-denied" ? "가입 코드가 올바르지 않습니다. 연결 코드를 받으셨다면 이 칸이 아니라 아래 '이미 있는 아이디에 합류하기' 칸에 넣어주세요." : authErrorMessage(err);
         paint();
       }
     };
@@ -2279,28 +2279,7 @@ function renderAdminDashboard(ownerId) {
   let practiceOpen = false;
   let maxPerStudent = 0;
   let toggling = false;
-  let filters = { search: "", studentClass: "", subject: "", unit: "", type: "", approval: "", difficulty: "" };
-  // 단원 필터 목록: 고른 과목(없으면 전체)의 문제에 실제로 들어 있는 단원
-  function unitFilterOptions(list, subject) {
-    const m = new Map(); let none = 0;
-    list.filter((q) => !subject || q.subject === subject).forEach((q) => {
-      if (!q.unit) { none++; return; }
-      const key = `${q.subject}||${q.unit}`;
-      m.set(key, (m.get(key) || 0) + 1);
-    });
-    const opts = [...m.entries()].map(([key, n]) => { const [sub, u] = key.split("||"); return { value: key, label: subject ? u : `${sub} ${u}`, n }; })
-      .sort((a, b) => a.label.localeCompare(b.label, "ko", { numeric: true }));
-    if (none) opts.push({ value: "__none__", label: "단원 없음", n: none });
-    return opts;
-  }
-  const unitMatches = (q, val) => !val || (val === "__none__" ? !q.unit : `${q.subject}||${q.unit || ""}` === val);
-  function refreshUnitFilter() {
-    const sel = document.getElementById("filter-unit");
-    if (!sel) return;
-    const opts = unitFilterOptions(questions, filters.subject);
-    if (filters.unit && !opts.some((o) => o.value === filters.unit)) filters.unit = "";
-    sel.innerHTML = `<option value="">전체 단원</option>${opts.map((o) => `<option value="${esc(o.value)}" ${filters.unit === o.value ? "selected" : ""}>${esc(o.label)} (${o.n})</option>`).join("")}`;
-  }
+  let filters = { search: "", studentClass: "", subject: "", type: "", approval: "", difficulty: "" };
   let busyId = null;
   let feedbacks = {};            // 문제 ID → 선생님 한마디 { message, at }
   let similarMap = new Map();    // 문제 ID → 비슷한 문제 목록
@@ -2390,7 +2369,6 @@ function renderAdminDashboard(ownerId) {
           <select class="input" id="filter-subject" style="padding:10px;font-size:13px;"><option value="">전체 과목</option>${SUBJECTS.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("")}</select>
           <select class="input" id="filter-type" style="padding:10px;font-size:13px;"><option value="">전체 유형</option>${Object.values(QUESTION_TYPES).map((t) => `<option value="${t}">${t}</option>`).join("")}</select>
           <select class="input" id="filter-approval" style="padding:10px;font-size:13px;"><option value="">전체 승인여부</option><option value="approved">승인</option><option value="pending">미승인</option><option value="imported">가져온 연습 문제</option><option value="similar">비슷한 문제 있음</option><option value="feedback">한마디 보낸 문제</option><option value="final">최종 선정</option></select>
-          <select class="input" id="filter-unit" style="padding:10px;font-size:13px;"><option value="">전체 단원</option></select>
           <select class="input" id="filter-difficulty" style="padding:10px;font-size:13px;"><option value="">전체 난이도</option>${DIFFICULTIES.map((d) => `<option value="${d}">${d}</option>`).join("")}<option value="none">난이도 없음</option></select>
         </div>
         <p style="font-size:12px;color:var(--ink-soft);margin:0;" id="result-count"></p>
@@ -2454,6 +2432,7 @@ function renderAdminDashboard(ownerId) {
 
   /* ---- 계정 관리: 구글 연결 / 여러 구글 계정 함께 쓰기 ---- */
   document.getElementById("account-btn").onclick = () => openAccountModal();
+  let activeInviteCode = null; // 가장 최근에 만든 연결 코드 (다시 만들면 이전 코드는 삭제)
   async function openAccountModal(note = "") {
     const user = auth.currentUser;
     const body = openModal("계정 관리", `<div class="center-screen" style="min-height:120px;"><div class="spinner spin"></div></div>`);
@@ -2489,7 +2468,7 @@ function renderAdminDashboard(ownerId) {
         </div>
         <div style="border-top:1px solid var(--line);padding-top:14px;">
           <p style="font-size:13px;font-weight:800;margin:0 0 4px;">다른 구글 계정 추가하기</p>
-          <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;line-height:1.6;">연결 코드를 만들고, 추가할 구글 계정으로 'Google로 로그인'을 한 뒤 첫 화면 아래 칸에 코드를 넣으세요. 코드는 30분 동안 한 번 쓸 수 있습니다.</p>
+          <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;line-height:1.6;">연결 코드를 만들고, 추가할 구글 계정으로 'Google로 로그인'을 한 뒤 첫 화면 아래 칸에 코드를 넣으세요. 코드는 30분 동안 한 번 쓸 수 있고, 다시 만들면 이전 코드는 사라집니다.</p>
           <div id="acc-invite-box"></div>
           <button class="btn btn-gold" id="acc-make-invite" style="width:100%;padding:11px;font-size:13px;">연결 코드 만들기</button>
         </div>
@@ -2504,10 +2483,15 @@ function renderAdminDashboard(ownerId) {
       } catch (e) { if (!GOOGLE_SILENT_CODES.includes(e.code)) { console.error(e); showNotice(authErrorMessage(e)); } }
     };
     body.querySelector("#acc-make-invite").onclick = async () => {
+      if (activeInviteCode) {
+        try { await deleteDoc(doc(db, COLLECTIONS.LINK_INVITES, activeInviteCode)); } catch (e) {} // 이미 쓰였거나 없으면 무시
+        activeInviteCode = null;
+      }
       const code = generateJoinCode(8);
       const expires = new Date(Date.now() + 30 * 60 * 1000);
       try {
         await setDoc(doc(db, COLLECTIONS.LINK_INVITES, code), { ownerId, createdAt: serverTimestamp(), expiresAt: Timestamp.fromDate(expires) });
+        activeInviteCode = code;
         body.querySelector("#acc-invite-box").innerHTML = `
           <div class="pop" style="text-align:center;background:var(--gold-soft);border-radius:14px;padding:14px;margin-bottom:10px;">
             <p style="margin:0 0 4px;font-size:12px;color:var(--gold-deep);font-weight:700;">연결 코드</p>
@@ -3107,17 +3091,8 @@ function renderAdminDashboard(ownerId) {
   // 한 반의 승인된 문제 목록에서 최종 선정 고르기
   function openFinalClassModal(c) {
     let showAll = false;
-    const f = { subject: "", unit: "", search: "" };
     function paint() {
-      const all = approvedOf(c);
-      const subjects = [...new Set(all.map((q) => q.subject).filter(Boolean))];
-      if (f.subject && !subjects.includes(f.subject)) { f.subject = ""; f.unit = ""; }
-      const unitOpts = unitFilterOptions(all, f.subject);
-      if (f.unit && !unitOpts.some((o) => o.value === f.unit)) f.unit = "";
-      const s = f.search.trim().toLowerCase();
-      const list = all.filter((q) => (!f.subject || q.subject === f.subject) && unitMatches(q, f.unit)
-          && (!s || [q.question, q.name, q.unit, q.answer].some((v) => String(v || "").toLowerCase().includes(s))))
-        .sort((a, b) => (b.isFinalPick ? 1 : 0) - (a.isFinalPick ? 1 : 0));
+      const list = approvedOf(c).slice().sort((a, b) => (b.isFinalPick ? 1 : 0) - (a.isFinalPick ? 1 : 0));
       const n = finalOf(c).length;
       const pending = questions.filter((q) => (q.class || "반 없음") === c && !q.isApproved && !q.isImported).length;
       const body = openModal(`${c} 최종 선정`, `
@@ -3128,12 +3103,7 @@ function renderAdminDashboard(ownerId) {
             <button type="button" class="btn btn-red" id="fc-clear" style="font-size:12px;padding:7px 10px;" ${n ? "" : "disabled"}>이 반 선정 해제</button>
           </div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1.4fr 1.2fr;gap:6px;margin-bottom:8px;">
-          <select class="input" id="fc-subject" style="padding:8px;font-size:12px;"><option value="">전체 과목</option>${subjects.map((x) => `<option value="${esc(x)}" ${f.subject === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
-          <select class="input" id="fc-unit" style="padding:8px;font-size:12px;"><option value="">전체 단원</option>${unitOpts.map((o) => `<option value="${esc(o.value)}" ${f.unit === o.value ? "selected" : ""}>${esc(o.label)} (${o.n})</option>`).join("")}</select>
-          <input class="input" id="fc-search" value="${esc(f.search)}" placeholder="문제·이름 검색 (Enter)" style="padding:8px;font-size:12px;">
-        </div>
-        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">${list.length === all.length ? `승인된 문제 ${all.length}개` : `승인된 문제 ${all.length}개 중 ${list.length}개`}${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.</p>
+        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">승인된 문제 ${list.length}개${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.</p>
         <div style="display:flex;flex-direction:column;gap:6px;max-height:min(60vh, 560px);overflow-y:auto;">
           ${list.length ? list.slice(0, showAll ? list.length : 80).map((q) => `
             <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid ${q.isFinalPick ? "var(--gold)" : "var(--line)"};background:${q.isFinalPick ? "var(--gold-soft)" : "#fff"};">
@@ -3159,11 +3129,6 @@ function renderAdminDashboard(ownerId) {
       });
       body.querySelectorAll("[data-fview]").forEach((b) => b.onclick = () => openQuestionModal(b.dataset.fview));
       const more = body.querySelector("#fc-more"); if (more) more.onclick = () => { showAll = true; paint(); };
-      body.querySelector("#fc-subject").onchange = (e) => { f.subject = e.target.value; f.unit = ""; paint(); };
-      body.querySelector("#fc-unit").onchange = (e) => { f.unit = e.target.value; paint(); };
-      const se = body.querySelector("#fc-search");
-      se.onchange = (e) => { f.search = e.target.value; paint(); };
-      se.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); f.search = e.target.value; paint(); document.getElementById("fc-search")?.focus(); } };
       body.querySelector("#fc-fill").onclick = async () => {
         const adds = fillCandidates(c);
         if (!adds.length) { showNotice("채울 수 있는 승인된 문제가 없어요."); return; }
@@ -3501,7 +3466,6 @@ function renderAdminDashboard(ownerId) {
     const list = questions.filter((q) => {
       if (filters.studentClass && q.class !== filters.studentClass) return false;
       if (filters.subject && q.subject !== filters.subject) return false;
-      if (!unitMatches(q, filters.unit)) return false;
       if (filters.type && q.type !== filters.type) return false;
       if (filters.approval === "approved" && !q.isApproved) return false;
       if (filters.approval === "pending" && (q.isApproved || q.isImported)) return false;
@@ -3834,8 +3798,7 @@ function renderAdminDashboard(ownerId) {
 
   document.getElementById("filter-search").oninput = (e) => { filters.search = e.target.value; renderTable(); };
   document.getElementById("filter-class").onchange = (e) => { filters.studentClass = e.target.value; renderTable(); };
-  document.getElementById("filter-subject").onchange = (e) => { filters.subject = e.target.value; refreshUnitFilter(); renderTable(); };
-  document.getElementById("filter-unit").onchange = (e) => { filters.unit = e.target.value; renderTable(); };
+  document.getElementById("filter-subject").onchange = (e) => { filters.subject = e.target.value; renderTable(); };
   document.getElementById("filter-type").onchange = (e) => { filters.type = e.target.value; renderTable(); };
   document.getElementById("filter-approval").onchange = (e) => { filters.approval = e.target.value; renderTable(); };
   document.getElementById("filter-difficulty").onchange = (e) => { filters.difficulty = e.target.value; renderTable(); };
@@ -3961,7 +3924,6 @@ function renderAdminDashboard(ownerId) {
       loading = false; loadErr = null;
       document.getElementById("live-dot").style.display = "inline-flex";
       similarMap = findSimilar(questions);
-      refreshUnitFilter();
       renderStats(); renderTable(); refreshUnitScopeOptions(); renderToggle(); schedulePracticeSync(); renderFinalPanel();
     },
     (err) => { console.error("문제 목록 구독 오류:", err); loadErr = "문제 목록을 불러오는 중 오류가 발생했습니다."; loading = false; renderTable(); }
