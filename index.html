@@ -2069,7 +2069,7 @@ function renderGoogleSetup() {
       } catch (err) {
         console.error(err);
         submitting = false;
-        joinErr = (err.code === "permission-denied" ? "합류할 수 없어요. 코드가 맞는지, 기간이 지나지 않았는지 확인해주세요." : authErrorMessage(err)) + ` [${err.code || err.message}]`;
+        joinErr = err.code === "permission-denied" ? "합류할 수 없어요. 코드가 맞는지, 기간이 지나지 않았는지 확인해주세요." : authErrorMessage(err);
         paint();
       }
     };
@@ -2096,7 +2096,7 @@ function renderGoogleSetup() {
       } catch (err) {
         console.error(err);
         submitting = false;
-        errMsg = err.code === "permission-denied" ? "가입 코드가 올바르지 않습니다. 연결 코드를 받으셨다면 이 칸이 아니라 아래 '이미 있는 아이디에 합류하기' 칸에 넣어주세요." : authErrorMessage(err);
+        errMsg = err.code === "permission-denied" ? "가입 코드가 올바르지 않습니다." : authErrorMessage(err);
         paint();
       }
     };
@@ -2279,7 +2279,28 @@ function renderAdminDashboard(ownerId) {
   let practiceOpen = false;
   let maxPerStudent = 0;
   let toggling = false;
-  let filters = { search: "", studentClass: "", subject: "", type: "", approval: "", difficulty: "" };
+  let filters = { search: "", studentClass: "", subject: "", unit: "", type: "", approval: "", difficulty: "" };
+  // 단원 필터 목록: 고른 과목(없으면 전체)의 문제에 실제로 들어 있는 단원
+  function unitFilterOptions(list, subject) {
+    const m = new Map(); let none = 0;
+    list.filter((q) => !subject || q.subject === subject).forEach((q) => {
+      if (!q.unit) { none++; return; }
+      const key = `${q.subject}||${q.unit}`;
+      m.set(key, (m.get(key) || 0) + 1);
+    });
+    const opts = [...m.entries()].map(([key, n]) => { const [sub, u] = key.split("||"); return { value: key, label: subject ? u : `${sub} ${u}`, n }; })
+      .sort((a, b) => a.label.localeCompare(b.label, "ko", { numeric: true }));
+    if (none) opts.push({ value: "__none__", label: "단원 없음", n: none });
+    return opts;
+  }
+  const unitMatches = (q, val) => !val || (val === "__none__" ? !q.unit : `${q.subject}||${q.unit || ""}` === val);
+  function refreshUnitFilter() {
+    const sel = document.getElementById("filter-unit");
+    if (!sel) return;
+    const opts = unitFilterOptions(questions, filters.subject);
+    if (filters.unit && !opts.some((o) => o.value === filters.unit)) filters.unit = "";
+    sel.innerHTML = `<option value="">전체 단원</option>${opts.map((o) => `<option value="${esc(o.value)}" ${filters.unit === o.value ? "selected" : ""}>${esc(o.label)} (${o.n})</option>`).join("")}`;
+  }
   let busyId = null;
   let feedbacks = {};            // 문제 ID → 선생님 한마디 { message, at }
   let similarMap = new Map();    // 문제 ID → 비슷한 문제 목록
@@ -2290,7 +2311,7 @@ function renderAdminDashboard(ownerId) {
   let ensuringJoinCode = false;
 
   // 랜덤 추첨 패널 상태
-  const draw = { source: "approved", diffs: [], easyFirst: false, count: DEFAULT_QUESTION_COUNT, customCount: "", scope: "all", scopeValue: "", typeMode: "ratio", multiplePercent: 70, result: null, startSettings: { revealMode: "익명", timerSeconds: null, autoAdvanceOnTimeout: false, participants: "" } };
+  const draw = { source: "approved", diffs: [], easyFirst: false, count: DEFAULT_QUESTION_COUNT, customCount: "", scope: "all", scopeValue: "", typeMode: "ratio", multiplePercent: 70, result: null, startSettings: { revealMode: "익명", timerSeconds: null, timerSound: "end", autoAdvanceOnTimeout: false, participants: "" } };
 
   app.innerHTML = `
     <div class="admin-wrap">
@@ -2369,6 +2390,7 @@ function renderAdminDashboard(ownerId) {
           <select class="input" id="filter-subject" style="padding:10px;font-size:13px;"><option value="">전체 과목</option>${SUBJECTS.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("")}</select>
           <select class="input" id="filter-type" style="padding:10px;font-size:13px;"><option value="">전체 유형</option>${Object.values(QUESTION_TYPES).map((t) => `<option value="${t}">${t}</option>`).join("")}</select>
           <select class="input" id="filter-approval" style="padding:10px;font-size:13px;"><option value="">전체 승인여부</option><option value="approved">승인</option><option value="pending">미승인</option><option value="imported">가져온 연습 문제</option><option value="similar">비슷한 문제 있음</option><option value="feedback">한마디 보낸 문제</option><option value="final">최종 선정</option></select>
+          <select class="input" id="filter-unit" style="padding:10px;font-size:13px;"><option value="">전체 단원</option></select>
           <select class="input" id="filter-difficulty" style="padding:10px;font-size:13px;"><option value="">전체 난이도</option>${DIFFICULTIES.map((d) => `<option value="${d}">${d}</option>`).join("")}<option value="none">난이도 없음</option></select>
         </div>
         <p style="font-size:12px;color:var(--ink-soft);margin:0;" id="result-count"></p>
@@ -2432,7 +2454,6 @@ function renderAdminDashboard(ownerId) {
 
   /* ---- 계정 관리: 구글 연결 / 여러 구글 계정 함께 쓰기 ---- */
   document.getElementById("account-btn").onclick = () => openAccountModal();
-  let activeInviteCode = null; // 가장 최근에 만든 연결 코드 (다시 만들면 이전 코드는 삭제)
   async function openAccountModal(note = "") {
     const user = auth.currentUser;
     const body = openModal("계정 관리", `<div class="center-screen" style="min-height:120px;"><div class="spinner spin"></div></div>`);
@@ -2468,7 +2489,7 @@ function renderAdminDashboard(ownerId) {
         </div>
         <div style="border-top:1px solid var(--line);padding-top:14px;">
           <p style="font-size:13px;font-weight:800;margin:0 0 4px;">다른 구글 계정 추가하기</p>
-          <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;line-height:1.6;">연결 코드를 만들고, 추가할 구글 계정으로 'Google로 로그인'을 한 뒤 첫 화면 아래 칸에 코드를 넣으세요. 코드는 30분 동안 한 번 쓸 수 있고, 다시 만들면 이전 코드는 사라집니다.</p>
+          <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;line-height:1.6;">연결 코드를 만들고, 추가할 구글 계정으로 'Google로 로그인'을 한 뒤 첫 화면 아래 칸에 코드를 넣으세요. 코드는 30분 동안 한 번 쓸 수 있습니다.</p>
           <div id="acc-invite-box"></div>
           <button class="btn btn-gold" id="acc-make-invite" style="width:100%;padding:11px;font-size:13px;">연결 코드 만들기</button>
         </div>
@@ -2483,15 +2504,10 @@ function renderAdminDashboard(ownerId) {
       } catch (e) { if (!GOOGLE_SILENT_CODES.includes(e.code)) { console.error(e); showNotice(authErrorMessage(e)); } }
     };
     body.querySelector("#acc-make-invite").onclick = async () => {
-      if (activeInviteCode) {
-        try { await deleteDoc(doc(db, COLLECTIONS.LINK_INVITES, activeInviteCode)); } catch (e) {} // 이미 쓰였거나 없으면 무시
-        activeInviteCode = null;
-      }
       const code = generateJoinCode(8);
       const expires = new Date(Date.now() + 30 * 60 * 1000);
       try {
         await setDoc(doc(db, COLLECTIONS.LINK_INVITES, code), { ownerId, createdAt: serverTimestamp(), expiresAt: Timestamp.fromDate(expires) });
-        activeInviteCode = code;
         body.querySelector("#acc-invite-box").innerHTML = `
           <div class="pop" style="text-align:center;background:var(--gold-soft);border-radius:14px;padding:14px;margin-bottom:10px;">
             <p style="margin:0 0 4px;font-size:12px;color:var(--gold-deep);font-weight:700;">연결 코드</p>
@@ -3091,8 +3107,17 @@ function renderAdminDashboard(ownerId) {
   // 한 반의 승인된 문제 목록에서 최종 선정 고르기
   function openFinalClassModal(c) {
     let showAll = false;
+    const f = { subject: "", unit: "", search: "" };
     function paint() {
-      const list = approvedOf(c).slice().sort((a, b) => (b.isFinalPick ? 1 : 0) - (a.isFinalPick ? 1 : 0));
+      const all = approvedOf(c);
+      const subjects = [...new Set(all.map((q) => q.subject).filter(Boolean))];
+      if (f.subject && !subjects.includes(f.subject)) { f.subject = ""; f.unit = ""; }
+      const unitOpts = unitFilterOptions(all, f.subject);
+      if (f.unit && !unitOpts.some((o) => o.value === f.unit)) f.unit = "";
+      const s = f.search.trim().toLowerCase();
+      const list = all.filter((q) => (!f.subject || q.subject === f.subject) && unitMatches(q, f.unit)
+          && (!s || [q.question, q.name, q.unit, q.answer].some((v) => String(v || "").toLowerCase().includes(s))))
+        .sort((a, b) => (b.isFinalPick ? 1 : 0) - (a.isFinalPick ? 1 : 0));
       const n = finalOf(c).length;
       const pending = questions.filter((q) => (q.class || "반 없음") === c && !q.isApproved && !q.isImported).length;
       const body = openModal(`${c} 최종 선정`, `
@@ -3103,7 +3128,12 @@ function renderAdminDashboard(ownerId) {
             <button type="button" class="btn btn-red" id="fc-clear" style="font-size:12px;padding:7px 10px;" ${n ? "" : "disabled"}>이 반 선정 해제</button>
           </div>
         </div>
-        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">승인된 문제 ${list.length}개${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.</p>
+        <div style="display:grid;grid-template-columns:1fr 1.4fr 1.2fr;gap:6px;margin-bottom:8px;">
+          <select class="input" id="fc-subject" style="padding:8px;font-size:12px;"><option value="">전체 과목</option>${subjects.map((x) => `<option value="${esc(x)}" ${f.subject === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
+          <select class="input" id="fc-unit" style="padding:8px;font-size:12px;"><option value="">전체 단원</option>${unitOpts.map((o) => `<option value="${esc(o.value)}" ${f.unit === o.value ? "selected" : ""}>${esc(o.label)} (${o.n})</option>`).join("")}</select>
+          <input class="input" id="fc-search" value="${esc(f.search)}" placeholder="문제·이름 검색 (Enter)" style="padding:8px;font-size:12px;">
+        </div>
+        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">${list.length === all.length ? `승인된 문제 ${all.length}개` : `승인된 문제 ${all.length}개 중 ${list.length}개`}${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.</p>
         <div style="display:flex;flex-direction:column;gap:6px;max-height:min(60vh, 560px);overflow-y:auto;">
           ${list.length ? list.slice(0, showAll ? list.length : 80).map((q) => `
             <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid ${q.isFinalPick ? "var(--gold)" : "var(--line)"};background:${q.isFinalPick ? "var(--gold-soft)" : "#fff"};">
@@ -3129,6 +3159,11 @@ function renderAdminDashboard(ownerId) {
       });
       body.querySelectorAll("[data-fview]").forEach((b) => b.onclick = () => openQuestionModal(b.dataset.fview));
       const more = body.querySelector("#fc-more"); if (more) more.onclick = () => { showAll = true; paint(); };
+      body.querySelector("#fc-subject").onchange = (e) => { f.subject = e.target.value; f.unit = ""; paint(); };
+      body.querySelector("#fc-unit").onchange = (e) => { f.unit = e.target.value; paint(); };
+      const se = body.querySelector("#fc-search");
+      se.onchange = (e) => { f.search = e.target.value; paint(); };
+      se.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); f.search = e.target.value; paint(); document.getElementById("fc-search")?.focus(); } };
       body.querySelector("#fc-fill").onclick = async () => {
         const adds = fillCandidates(c);
         if (!adds.length) { showNotice("채울 수 있는 승인된 문제가 없어요."); return; }
@@ -3383,6 +3418,15 @@ function renderAdminDashboard(ownerId) {
                 ${TIMER_OPTIONS.map((opt) => `<option value="${opt.value === null ? "null" : opt.value}" ${s.timerSeconds === opt.value ? "selected" : ""}>${opt.label}</option>`).join("")}
               </select>
             </div>
+            <div>
+              <p style="font-size:12px;color:var(--ink-soft);margin:0 0 6px;">타이머 소리</p>
+              <div style="display:flex;gap:6px;">
+                <select id="pre-timer-sound" class="input" style="flex:1;padding:9px;">
+                  ${Object.entries(TIMER_SOUNDS).map(([k, l]) => `<option value="${k}" ${(s.timerSound || "end") === k ? "selected" : ""}>${l}</option>`).join("")}
+                </select>
+                <button type="button" class="btn btn-ghost" id="pre-sound-test" style="padding:8px 12px;font-size:12px;white-space:nowrap;">미리 듣기</button>
+              </div>
+            </div>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);">
               <input type="checkbox" id="pre-auto-advance-check" ${s.autoAdvanceOnTimeout ? "checked" : ""} style="accent-color:var(--gold);width:16px;height:16px;">
               시간 종료 시 자동으로 다음 문제로 이동
@@ -3446,6 +3490,14 @@ function renderAdminDashboard(ownerId) {
       const v = e.target.value;
       draw.startSettings.timerSeconds = v === "null" ? null : Number(v);
     };
+    const soundSel = document.getElementById("pre-timer-sound");
+    if (soundSel) soundSel.onchange = (e) => { draw.startSettings.timerSound = e.target.value; };
+    const soundTest = document.getElementById("pre-sound-test");
+    if (soundTest) soundTest.onclick = () => {
+      const v = draw.startSettings.timerSound || "end";
+      if (v === "tick") { [0, 1, 2].forEach((i) => setTimeout(() => playTick(false), i * 1000)); [3, 4].forEach((i) => setTimeout(() => playTick(true), i * 1000)); setTimeout(playBeep, 5000); }
+      else if (v === "end") playBeep();
+    };
     const autoAdvanceCheck = document.getElementById("pre-auto-advance-check");
     if (autoAdvanceCheck) autoAdvanceCheck.onchange = (e) => { draw.startSettings.autoAdvanceOnTimeout = e.target.checked; };
     const participantsInput = document.getElementById("pre-participants");
@@ -3466,6 +3518,7 @@ function renderAdminDashboard(ownerId) {
     const list = questions.filter((q) => {
       if (filters.studentClass && q.class !== filters.studentClass) return false;
       if (filters.subject && q.subject !== filters.subject) return false;
+      if (!unitMatches(q, filters.unit)) return false;
       if (filters.type && q.type !== filters.type) return false;
       if (filters.approval === "approved" && !q.isApproved) return false;
       if (filters.approval === "pending" && (q.isApproved || q.isImported)) return false;
@@ -3798,7 +3851,8 @@ function renderAdminDashboard(ownerId) {
 
   document.getElementById("filter-search").oninput = (e) => { filters.search = e.target.value; renderTable(); };
   document.getElementById("filter-class").onchange = (e) => { filters.studentClass = e.target.value; renderTable(); };
-  document.getElementById("filter-subject").onchange = (e) => { filters.subject = e.target.value; renderTable(); };
+  document.getElementById("filter-subject").onchange = (e) => { filters.subject = e.target.value; refreshUnitFilter(); renderTable(); };
+  document.getElementById("filter-unit").onchange = (e) => { filters.unit = e.target.value; renderTable(); };
   document.getElementById("filter-type").onchange = (e) => { filters.type = e.target.value; renderTable(); };
   document.getElementById("filter-approval").onchange = (e) => { filters.approval = e.target.value; renderTable(); };
   document.getElementById("filter-difficulty").onchange = (e) => { filters.difficulty = e.target.value; renderTable(); };
@@ -3924,6 +3978,7 @@ function renderAdminDashboard(ownerId) {
       loading = false; loadErr = null;
       document.getElementById("live-dot").style.display = "inline-flex";
       similarMap = findSimilar(questions);
+      refreshUnitFilter();
       renderStats(); renderTable(); refreshUnitScopeOptions(); renderToggle(); schedulePracticeSync(); renderFinalPanel();
     },
     (err) => { console.error("문제 목록 구독 오류:", err); loadErr = "문제 목록을 불러오는 중 오류가 발생했습니다."; loading = false; renderTable(); }
@@ -3975,18 +4030,36 @@ function renderAdminDashboard(ownerId) {
 /* =========================================================================
    골든벨 진행 화면
    ========================================================================= */
-function playBeep() {
+// 타이머 소리: end = 종료음만, tick = 초침 소리 + 종료음, off = 소리 없음
+const TIMER_SOUNDS = { end: "종료음만", tick: "초침 소리 + 종료음", off: "소리 끄기" };
+let sharedAudio = null;
+function audioCtx() {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.type = "sine"; osc.frequency.value = 880;
-    gain.gain.setValueAtTime(0.2, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
-    osc.start(); osc.stop(ctx.currentTime + 0.6);
-  } catch (err) { console.warn("효과음 재생 실패:", err); }
+    if (!sharedAudio) { const AC = window.AudioContext || window.webkitAudioContext; sharedAudio = new AC(); }
+    if (sharedAudio.state === "suspended") sharedAudio.resume();
+    return sharedAudio;
+  } catch (e) { return null; }
+}
+function tone(freq, dur, vol, type = "sine", at = 0) {
+  const ctx = audioCtx(); if (!ctx) return;
+  const t0 = ctx.currentTime + at;
+  const osc = ctx.createOscillator(), gain = ctx.createGain();
+  osc.connect(gain); gain.connect(ctx.destination);
+  osc.type = type; osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(vol, t0 + 0.005);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.start(t0); osc.stop(t0 + dur + 0.02);
+}
+// 시간 끝: '띠-리-링' 세 번
+function playBeep() {
+  try { tone(880, 0.35, 0.25, "sine", 0); tone(880, 0.35, 0.25, "sine", 0.4); tone(1175, 0.7, 0.28, "sine", 0.8); }
+  catch (err) { console.warn("효과음 재생 실패:", err); }
+}
+// 초침 '똑딱' (마지막 5초는 더 높고 크게)
+function playTick(urgent) {
+  try { if (urgent) tone(1500, 0.08, 0.22, "square"); else tone(1000, 0.05, 0.12, "triangle"); }
+  catch (err) {}
 }
 function timerHTML(totalSeconds, remainingSeconds) {
   if (totalSeconds === null || totalSeconds === undefined) return `<div class="timer-none">제한 없음</div>`;
@@ -4044,6 +4117,9 @@ function renderGoldenBellPage() {
   // 새로고침해도 진행 중이던 문제 번호에서 이어서 시작
   if (Number.isInteger(quizData.currentIndex) && quizData.currentIndex >= 0 && quizData.currentIndex < questions.length) index = quizData.currentIndex;
   function saveProgress() { quizData = { ...quizData, currentIndex: index }; saveSession(ACTIVE_QUIZ_KEY, quizData); }
+  // 시작 전 준비 화면 (새로고침하면 이미 시작한 골든벨은 이어서 진행)
+  let started = !!quizData.started;
+  let counting = false;
 
   function getSettings() { return quizData.settings || { revealMode: "익명", timerSeconds: null, autoAdvanceOnTimeout: false }; }
 
@@ -4096,10 +4172,13 @@ function renderGoldenBellPage() {
           timeLeft = 0;
           if (!hasBeeped) {
             hasBeeped = true;
-            playBeep();
+            if ((getSettings().timerSound || "end") !== "off") playBeep();
             if (settings.autoAdvanceOnTimeout && !revivalMode) advanceTimeout = setTimeout(() => { advanceTimeout = null; goNext(); }, 800);
           }
-        } else timeLeft -= 1;
+        } else {
+          timeLeft -= 1;
+          if ((getSettings().timerSound || "end") === "tick") playTick(timeLeft <= 5);
+        }
         paintTimer();
       }, 1000);
     }
@@ -4116,8 +4195,13 @@ function renderGoldenBellPage() {
   }
 
   // 발표용 키보드 단축키: → 다음, ← 이전, 스페이스/엔터 정답 보기
+  // 새로고침한 뒤에도 화면을 한 번 누르면 타이머 소리가 나도록
+  const unlockAudio = () => audioCtx();
+  document.addEventListener("pointerdown", unlockAudio);
+  registerCleanup(() => document.removeEventListener("pointerdown", unlockAudio));
   const keyHandler = (e) => {
     if (finished || e.target.closest?.("select, input, textarea")) return;
+    if (!started) { if ((e.key === " " || e.key === "Enter") && !counting) { e.preventDefault(); beginCountdown(); } return; }
     if (e.key === "ArrowRight") { e.preventDefault(); goNext(); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); goPrev(); }
     else if ((e.key === " " || e.key === "Enter") && !revealed) { e.preventDefault(); revealed = true; paintQuestionArea(); }
@@ -4129,9 +4213,22 @@ function renderGoldenBellPage() {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
     else document.exitFullscreen?.();
   }
-  const fsHandler = () => { isFullscreen = !!document.fullscreenElement; paintTopbar(); };
+  const fsHandler = () => { isFullscreen = !!document.fullscreenElement; if (!started) { if (!counting) paintLobby(); } else if (!finished) paintTopbar(); };
   document.addEventListener("fullscreenchange", fsHandler);
   registerCleanup(() => document.removeEventListener("fullscreenchange", fsHandler));
+
+  // 중간에 끝내기 (몇 번 문제까지 했는지 기록해 결과 화면에 보여 줌)
+  function endGoldenBell() {
+    const done = index + 1;
+    const msg = done < questions.length
+      ? `골든벨을 여기서 끝낼까요?\n${questions.length}문제 중 ${done}번 문제까지 했어요.`
+      : "골든벨을 끝내고 결과 화면으로 갈까요?";
+    if (!window.confirm(msg)) return;
+    quizData = { ...quizData, endedAt: done };
+    saveSession(ACTIVE_QUIZ_KEY, quizData);
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    revivalMode = false; finished = true; paintAll();
+  }
 
   function paintAll() {
     if (finished) { paintSummary(); return; }
@@ -4212,6 +4309,7 @@ function renderGoldenBellPage() {
         <button class="gb-text-btn" id="theme-toggle-btn">${gbTheme() === "light" ? "칠판 화면" : "화이트보드 화면"}</button>
         <button class="gb-text-btn" id="settings-toggle-btn">설정</button>
         <button class="gb-text-btn" id="fullscreen-btn">${isFullscreen ? "전체화면 끄기" : "전체화면"}</button>
+        <button class="gb-text-btn" id="end-gb-btn" style="background:var(--red);color:#fff;" title="골든벨을 여기서 끝내고 결과 화면으로">골든벨 종료</button>
       </div>
       ${showSettings ? settingsPanelHTML(settings) : ""}`;
     const slot = document.getElementById("gb-survivors-slot");
@@ -4223,6 +4321,7 @@ function renderGoldenBellPage() {
       paintTopbar();
     };
     document.getElementById("fullscreen-btn").onclick = toggleFullscreen;
+    document.getElementById("end-gb-btn").onclick = endGoldenBell;
     bindSurvivors();
     if (showSettings) bindSettingsPanel(settings);
   }
@@ -4253,6 +4352,12 @@ function renderGoldenBellPage() {
           </select>
         </div>
         <div style="margin-bottom:12px;">
+          <p style="font-size:12px;color:var(--gb-muted);margin:0 0 6px;">타이머 소리</p>
+          <select id="timer-sound-select" style="width:100%;padding:9px;border-radius:10px;background:var(--gb-input);color:var(--gb-fg);border:1px solid var(--gb-line);">
+            ${Object.entries(TIMER_SOUNDS).map(([k, l]) => `<option value="${k}" ${(settings.timerSound || "end") === k ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div style="margin-bottom:12px;">
           <p style="font-size:12px;color:var(--gb-muted);margin:0 0 6px;">화면</p>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
             <button type="button" class="gb-theme-opt" data-theme="dark" style="padding:9px;border-radius:8px;font-weight:700;font-size:13px;background:${gbTheme() === "dark" ? "var(--gold)" : "var(--gb-input)"};color:${gbTheme() === "dark" ? "#2A2208" : "var(--gb-fg)"};">칠판</button>
@@ -4274,6 +4379,10 @@ function renderGoldenBellPage() {
       updateSettings({ ...settings, timerSeconds: v === "null" ? null : Number(v) });
     };
     document.getElementById("auto-advance-check").onchange = (e) => updateSettings({ ...settings, autoAdvanceOnTimeout: e.target.checked });
+    document.getElementById("timer-sound-select").onchange = (e) => {
+      updateSettings({ ...settings, timerSound: e.target.value });
+      if (e.target.value === "tick") playTick(false); else if (e.target.value === "end") playBeep(); // 미리 듣기
+    };
   }
 
   function paintQuestionArea() {
@@ -4319,7 +4428,9 @@ function renderGoldenBellPage() {
   function paintSummary() {
     if (timerInterval) clearInterval(timerInterval);
     if (advanceTimeout) { clearTimeout(advanceTimeout); advanceTimeout = null; }
-    const qs = quizData.questions;
+    const allQs = quizData.questions;
+    const early = quizData.endedAt && quizData.endedAt < allQs.length;
+    const qs = early ? allQs.slice(0, quizData.endedAt) : allQs; // 중간에 끝냈으면 진행한 문제만 집계
     const subjectsUsed = [...new Set(qs.map((q) => q.subject))];
     const studentMap = new Map();
     qs.forEach((q) => { const key = `${q.class}-${q.number}-${q.name}`; if (!studentMap.has(key)) studentMap.set(key, q); });
@@ -4342,7 +4453,7 @@ function renderGoldenBellPage() {
           <div class="gate-bell gb-summary-bell">${BELL_SVG}</div>
           <h1 style="font-family:var(--font-display);font-weight:var(--display-weight);font-size:2em;margin-bottom:1em;">${quizData.practice ? "연습 골든벨이 끝났어요!" : "골든벨이 종료되었습니다!"}</h1>
           <div class="gb-summary-grid">
-            <div class="gb-summary-box"><p style="color:var(--gb-muted);font-size:.8em;margin:0;">총 문제 수</p><p style="font-size:1.6em;font-weight:800;margin:4px 0 0;">${qs.length}</p></div>
+            <div class="gb-summary-box"><p style="color:var(--gb-muted);font-size:.8em;margin:0;">${early ? "진행한 문제" : "총 문제 수"}</p><p style="font-size:1.6em;font-weight:800;margin:4px 0 0;">${early ? `${qs.length}<span style="font-size:.55em;color:var(--gb-muted);"> / ${allQs.length}</span>` : allQs.length}</p></div>
             <div class="gb-summary-box"><p style="color:var(--gb-muted);font-size:.8em;margin:0;">출제 학생 수</p><p style="font-size:1.6em;font-weight:800;margin:4px 0 0;">${students.length}</p></div>
             ${quizData.participants ? `<div class="gb-summary-box" style="grid-column:1 / -1;text-align:center;border:2px solid var(--gold);background:transparent;"><p style="color:var(--gb-muted);font-size:.8em;margin:0;">끝까지 남은 학생</p><p style="font-size:2.2em;font-weight:800;margin:4px 0 0;color:var(--gold);">${quizData.survivors ?? quizData.participants}명 <span style="font-size:.9em;color:var(--gb-muted);">/ ${quizData.participants}명</span></p></div>` : ""}
           </div>
@@ -4359,8 +4470,62 @@ function renderGoldenBellPage() {
     document.getElementById("back-to-admin-btn").onclick = () => { sessionStorage.removeItem(ACTIVE_QUIZ_KEY); location.hash = "/admin"; };
   }
 
-  resetTimerForCurrentQuestion();
-  paintAll();
+  // ---- 준비 화면 ----
+  function paintLobby() {
+    const s = getSettings();
+    const subjects = [...new Set(questions.map((q) => q.subject).filter(Boolean))];
+    const classes = [...new Set(questions.map((q) => q.class).filter(Boolean))];
+    const rev = revivalList().length;
+    const chip = (label, value) => `<div class="gb-summary-box" style="text-align:center;"><p style="color:var(--gb-muted);font-size:.75em;margin:0;">${label}</p><p style="font-size:1.5em;font-weight:800;margin:.15em 0 0;">${value}</p></div>`;
+    app.innerHTML = `
+      <div class="gb-summary">
+        <div class="fade-in" style="max-width:min(1100px, 92vw);width:100%;">
+          <div style="display:flex;justify-content:flex-end;gap:.45em;margin-bottom:1em;">
+            <button class="gb-text-btn" id="lobby-theme">${gbTheme() === "light" ? "칠판 화면" : "화이트보드 화면"}</button>
+            <button class="gb-text-btn" id="lobby-fs">${isFullscreen ? "전체화면 끄기" : "전체화면"}</button>
+          </div>
+          <div class="gate-bell gb-summary-bell">${BELL_SVG}</div>
+          <h1 style="font-family:var(--font-display);font-weight:var(--display-weight);font-size:2.6em;margin:.1em 0 .2em;">${quizData.practice ? "연습 골든벨" : "골든벨"}</h1>
+          <p style="color:var(--gb-muted);margin:0 0 1.4em;font-size:1em;">${esc(subjects.join(" · "))}${classes.length > 1 ? ` · ${esc(classes.join(", "))}` : ""}</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(9em, 1fr));gap:.6em;max-width:min(1000px, 90vw);margin:0 auto 1.6em;">
+            ${chip("문제", `${questions.length}개`)}
+            ${chip("타이머", s.timerSeconds ? `${s.timerSeconds}초${(s.timerSound || "end") === "tick" ? " · 초침" : (s.timerSound === "off" ? " · 무음" : "")}` : "없음")}
+            ${quizData.participants ? chip("참가 학생", `${quizData.participants}명`) : ""}
+            ${rev ? chip("패자부활 문제", `${rev}개`) : ""}
+          </div>
+          <button class="gb-reveal-btn" id="lobby-start" style="font-size:1.6em;padding:.6em 2.2em;background:var(--gold);color:#2A2208;">골든벨 시작!</button>
+          <p style="color:var(--gb-faint);font-size:.8em;margin:1em 0 0;">스페이스나 엔터를 눌러도 시작해요. 시작하면 3, 2, 1 뒤에 1번 문제가 나와요.</p>
+          <p style="margin:1.4em 0 0;"><a href="#/admin" style="color:var(--gb-muted);font-size:.85em;text-decoration:underline;">관리자 화면으로 돌아가기</a></p>
+        </div>
+      </div>`;
+    document.getElementById("lobby-start").onclick = beginCountdown;
+    document.getElementById("lobby-theme").onclick = () => { applyGbTheme(gbTheme() === "light" ? "dark" : "light"); paintLobby(); };
+    document.getElementById("lobby-fs").onclick = toggleFullscreen;
+  }
+  function beginCountdown() {
+    if (counting || started) return;
+    counting = true;
+    audioCtx(); // 버튼을 누른 순간 소리를 켜 둠 (브라우저는 사용자가 누르기 전에는 소리를 막음)
+    let n = 3;
+    const show = () => {
+      app.innerHTML = `<div class="gb-summary"><div class="pop" style="font-family:var(--font-display);font-weight:800;font-size:min(40vh, 22em);line-height:1;color:var(--gold);">${n}</div></div>`;
+    };
+    show();
+    const t = setInterval(() => {
+      n -= 1;
+      if (n > 0) { show(); return; }
+      clearInterval(t);
+      counting = false; started = true;
+      quizData = { ...quizData, started: true };
+      saveSession(ACTIVE_QUIZ_KEY, quizData);
+      resetTimerForCurrentQuestion();
+      paintAll();
+    }, 800);
+    registerCleanup(() => clearInterval(t));
+  }
+
+  if (started) { resetTimerForCurrentQuestion(); paintAll(); }
+  else paintLobby();
 }
 
 /* ---------------- 시작 ----------------
