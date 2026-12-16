@@ -2990,49 +2990,61 @@ function renderAdminDashboard(ownerId) {
   let finalPerClass = 10;   // 반마다 최종으로 고를 문제 수 (settings.finalPerClass)
   // 표시할 반: 설정의 반 + 최종 선정 문제가 있는 다른 반(가져온 문제 등)
   function finalClasses() {
-    const extra = [...new Set(questions.filter((q) => isFinal(q) && !CLASSES.includes(q.class)).map((q) => q.class || "반 없음"))];
+    const extra = [...new Set(questions.filter((q) => isFinal(q) && !CLASSES.includes(finalFor(q))).map(finalFor))];
     return [...CLASSES, ...extra];
   }
-  // 학생이 고쳐서 다시 '미승인'이 된 문제는 다시 승인할 때까지 최종 선정에서 빠짐
-  const isFinal = (q) => !!(q.isFinalPick && q.isApproved);
-  const finalOf = (c) => questions.filter((q) => isFinal(q) && (q.class || "반 없음") === c);
+  // 최종 선정은 승인과 따로 관리 (승인을 취소해도 선생님이 빼기 전까지는 골든벨 문제로 남음)
+  const isFinal = (q) => !!q.isFinalPick;
+  // 최종 선정 문제가 어느 반 몫인지 (다른 반에서 끌어온 문제는 finalClass에 그 반이 적혀 있음)
+  const finalFor = (q) => q.finalClass || q.class || "반 없음";
+  const isBorrowed = (q) => !!(q.isFinalPick && q.finalClass && q.finalClass !== (q.class || "반 없음"));
+  const finalOf = (c) => questions.filter((q) => isFinal(q) && finalFor(q) === c);
   const approvedOf = (c) => questions.filter((q) => q.isApproved && (q.class || "반 없음") === c);
   // 최종 선정 켜기/끄기 (켜면 승인도 함께, 여러 개를 한 번에)
-  async function setFinalPick(list, on) {
+  // forClass: 어느 반 몫으로 고르는지 (안 주면 그 문제를 낸 반)
+  async function setFinalPick(list, on, forClass = null) {
     if (!list.length) return true;
+    const patchOf = (q) => on ? { isFinalPick: true, isApproved: true, finalClass: forClass || q.class || "" } : { isFinalPick: false, finalClass: "" };
     try {
       for (let i = 0; i < list.length; i += 450) {
         const batch = writeBatch(db);
-        list.slice(i, i + 450).forEach((q) => batch.update(doc(db, COLLECTIONS.QUESTIONS, q.id), on ? { isFinalPick: true, isApproved: true } : { isFinalPick: false }));
+        list.slice(i, i + 450).forEach((q) => batch.update(doc(db, COLLECTIONS.QUESTIONS, q.id), patchOf(q)));
         await batch.commit();
       }
       // 화면이 바로 바뀌도록 먼저 반영 (곧 실시간 업데이트로 다시 맞춰짐)
-      list.forEach((q) => { const x = questions.find((y) => y.id === q.id); if (x) { x.isFinalPick = on; if (on) x.isApproved = true; } });
+      list.forEach((q) => { const x = questions.find((y) => y.id === q.id); if (x) Object.assign(x, patchOf(q)); });
       if (on) list.forEach((q) => clearFeedback(q.id));
       renderFinalPanel(); renderTable(); renderStats();
       return true;
     } catch (err) {
       console.error(err);
-      showNotice(err.code === "permission-denied" ? "저장하지 못했어요. Firestore 규칙에 isFinalPick이 추가됐는지 확인해주세요." : "최종 선정 저장 중 오류가 발생했습니다.");
+      showNotice(err.code === "permission-denied" ? "저장하지 못했어요. Firestore 규칙에 isFinalPick·finalClass가 추가됐는지 확인해주세요." : "최종 선정 저장 중 오류가 발생했습니다.");
       return false;
     }
   }
   // 부족한 만큼 무작위로 채움 (이미 고른 문제와 비슷한 문제는 되도록 피함)
-  function fillCandidates(c) {
+  // 우리 반 문제를 먼저 쓰고, 모자라면 다른 반의 (아직 아무 반도 고르지 않은) 승인 문제를 끌어옴
+  // taken: 같은 번에 다른 반이 이미 고른 문제 (한 문제가 두 반에 들어가지 않게)
+  function fillCandidates(c, taken = new Set(), { borrow = true, already = 0, ownOnlyPass = false } = {}) {
     const chosen = finalOf(c);
-    const need = finalPerClass - chosen.length;
-    if (need <= 0) return [];
+    const need = finalPerClass - chosen.length - already;
+    if (need <= 0) return { own: [], borrowed: [] };
     const picked = [];
-    const isSimilarToChosen = (q) => (similarMap.get(q.id) || []).some((x) => chosen.some((y) => y.id === x.id) || picked.some((y) => y.id === x.id));
-    const pool = shuffle(approvedOf(c).filter((q) => !q.isFinalPick));
-    for (const q of pool) { if (picked.length >= need) break; if (!isSimilarToChosen(q)) picked.push(q); }
-    for (const q of pool) { if (picked.length >= need) break; if (!picked.includes(q)) picked.push(q); }
-    return picked;
+    const isSimilarToAny = (q) => (similarMap.get(q.id) || []).some((x) => chosen.some((y) => y.id === x.id) || picked.some((y) => y.id === x.id) || questions.some((y) => y.id === x.id && isFinal(y)));
+    const free = (q) => !q.isFinalPick && !taken.has(q.id);
+    const take = (pool) => {
+      for (const q of pool) { if (picked.length >= need) break; if (!isSimilarToAny(q)) picked.push(q); }
+      for (const q of pool) { if (picked.length >= need) break; if (!picked.includes(q)) picked.push(q); }
+    };
+    if (!ownOnlyPass || !borrow) take(shuffle(approvedOf(c).filter(free)));
+    const ownCount = picked.length;
+    if (borrow && picked.length < need) take(shuffle(questions.filter((q) => q.isApproved && (q.class || "반 없음") !== c && free(q))));
+    return { own: picked.slice(0, ownCount), borrowed: picked.slice(ownCount) };
   }
   // 반이 번갈아 나오도록 섞기 (1반 → 2반 → 3반 → 1반 …)
   function interleaveByClass(list) {
     const groups = new Map();
-    shuffle(list).forEach((q) => { const k = q.class || "반 없음"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(q); });
+    shuffle(list).forEach((q) => { const k = finalFor(q); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(q); });
     const lists = shuffle([...groups.values()]);
     const out = [];
     for (let r = 0; out.length < list.length; r++) lists.forEach((g) => { if (g[r]) out.push(g[r]); });
@@ -3050,7 +3062,8 @@ function renderAdminDashboard(ownerId) {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
             <p style="font-weight:700;font-size:14px;margin:0 0 3px;">반별 최종 선정 <span style="color:var(--gold-deep);">${total}문제</span></p>
-            <p style="font-size:12px;color:var(--ink-soft);margin:0;">반을 눌러 그 반의 승인된 문제 중에서 골든벨에 낼 문제를 고르세요.</p>
+            <p style="font-size:12px;color:var(--ink-soft);margin:0;">반을 눌러 골든벨에 낼 문제를 고르세요. 문제가 모자라면 다른 반 승인 문제를 끌어와 그 반 몫으로 넣을 수 있어요.</p>
+            ${(() => { const w = questions.filter((q) => q.isFinalPick && !q.isApproved); return w.length ? `<p style="font-size:12px;color:var(--red);font-weight:700;margin:4px 0 0;">최종 선정했지만 지금은 미승인인 문제가 ${w.length}개 있어요${w.some((q) => q.studentEditedAt) ? " (학생이 고친 문제 포함)" : ""}. 반을 눌러 확인해 보세요.</p>` : ""; })()}
           </div>
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;">
             반마다
@@ -3061,7 +3074,7 @@ function renderAdminDashboard(ownerId) {
         <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(120px, 1fr));gap:8px;">
           ${classes.map((c) => {
             const n = finalOf(c).length, a = approvedOf(c).length;
-            const st = n === finalPerClass ? ["var(--green-soft)", "var(--green)", "완료"] : n > finalPerClass ? ["var(--red-soft)", "var(--red)", `${n - finalPerClass}개 많음`] : ["#fff", "var(--ink)", a < finalPerClass ? `승인 ${a}개뿐` : `${finalPerClass - n}개 더`];
+            const st = n === finalPerClass ? ["var(--green-soft)", "var(--green)", "완료"] : n > finalPerClass ? ["var(--red-soft)", "var(--red)", `${n - finalPerClass}개 많음`] : ["#fff", "var(--ink)", a < finalPerClass ? `${finalPerClass - n}개 더 · 다른 반에서 끌어오기` : `${finalPerClass - n}개 더`];
             return `<button type="button" class="final-class-btn" data-fc="${esc(c)}" style="text-align:left;background:${st[0]};border:1px solid var(--line);border-radius:10px;padding:9px 11px;">
               <div style="font-size:13px;font-weight:800;color:var(--ink);">${esc(c)}</div>
               <div style="font-size:20px;font-weight:800;color:${st[1]};font-variant-numeric:tabular-nums;">${n}<span style="font-size:12px;color:var(--ink-soft);font-weight:700;"> / ${finalPerClass}</span></div>
@@ -3083,10 +3096,17 @@ function renderAdminDashboard(ownerId) {
     };
     el.querySelectorAll(".final-class-btn").forEach((b) => b.onclick = () => openFinalClassModal(b.dataset.fc));
     el.querySelector("#final-fill-all").onclick = async () => {
-      const adds = short.flatMap((c) => fillCandidates(c));
-      if (!adds.length) { showNotice("채울 수 있는 승인된 문제가 없어요."); return; }
-      if (!window.confirm(`${short.join(", ")}에 승인된 문제 중 ${adds.length}개를 무작위로 골라 채울까요?\n(이미 고른 문제와 비슷한 문제는 되도록 피해요)`)) return;
-      if (await setFinalPick(adds, true)) showNotice(`${adds.length}개를 최종 선정했어요.`);
+      // 1) 모든 반이 먼저 자기 반 문제로 채우고, 2) 그래도 모자란 반만 다른 반 문제를 끌어옴
+      const taken = new Set();
+      const plan = short.map((c) => { const r = fillCandidates(c, taken, { borrow: false }); r.own.forEach((q) => taken.add(q.id)); return { c, own: r.own, borrowed: [] }; });
+      plan.forEach((p) => { const r = fillCandidates(p.c, taken, { already: p.own.length, ownOnlyPass: true }); p.borrowed = r.borrowed; r.borrowed.forEach((q) => taken.add(q.id)); });
+      const ownN = plan.reduce((a, p) => a + p.own.length, 0), borN = plan.reduce((a, p) => a + p.borrowed.length, 0);
+      if (!ownN && !borN) { showNotice("채울 수 있는 승인된 문제가 없어요."); return; }
+      const borLines = plan.filter((p) => p.borrowed.length).map((p) => `${p.c}: 다른 반 문제 ${p.borrowed.length}개`).join(", ");
+      if (!window.confirm(`${short.join(", ")}을(를) 무작위로 채울까요?\n우리 반 문제 ${ownN}개${borN ? ` + 다른 반에서 끌어온 문제 ${borN}개 (${borLines})` : ""}\n(이미 고른 문제와 비슷한 문제는 되도록 피해요)`)) return;
+      let ok = true;
+      for (const p of plan) if (p.own.length || p.borrowed.length) ok = (await setFinalPick([...p.own, ...p.borrowed], true, p.c)) && ok;
+      if (ok) showNotice(`${ownN + borN}개를 최종 선정했어요.${borN ? ` (다른 반에서 ${borN}개 끌어옴)` : ""}`);
     };
     el.querySelector("#final-clear-all").onclick = async () => {
       const list = questions.filter((q) => q.isFinalPick);
@@ -3107,9 +3127,14 @@ function renderAdminDashboard(ownerId) {
   // 한 반의 승인된 문제 목록에서 최종 선정 고르기
   function openFinalClassModal(c) {
     let showAll = false;
+    let mode = "own"; // own = 우리 반 문제, borrow = 다른 반 문제 끌어오기
     const f = { subject: "", unit: "", search: "" };
     function paint() {
-      const all = approvedOf(c);
+      // 우리 반: 우리 반이 낸 승인 문제 + 다른 반에서 끌어와 우리 반 몫이 된 문제 (승인 취소됐어도 최종 선정이면 보임)
+      // 다른 반: 다른 반이 낸 승인 문제 중 아직 어느 반도 고르지 않은 것
+      const all = mode === "own"
+        ? questions.filter((q) => ((q.class || "반 없음") === c && (q.isApproved || q.isFinalPick)) || (q.isFinalPick && finalFor(q) === c))
+        : questions.filter((q) => q.isApproved && (q.class || "반 없음") !== c && !q.isFinalPick);
       const subjects = [...new Set(all.map((q) => q.subject).filter(Boolean))];
       if (f.subject && !subjects.includes(f.subject)) { f.subject = ""; f.unit = ""; }
       const unitOpts = unitFilterOptions(all, f.subject);
@@ -3120,6 +3145,8 @@ function renderAdminDashboard(ownerId) {
         .sort((a, b) => (b.isFinalPick ? 1 : 0) - (a.isFinalPick ? 1 : 0));
       const n = finalOf(c).length;
       const pending = questions.filter((q) => (q.class || "반 없음") === c && !q.isApproved && !q.isImported).length;
+      const borrowedN = finalOf(c).filter(isBorrowed).length;
+      const tabBtn = (k, label) => `<button type="button" class="pill-btn fc-mode ${mode === k ? "active" : ""}" data-mode="${k}" style="padding:8px 12px;font-size:12px;">${label}</button>`;
       const body = openModal(`${c} 최종 선정`, `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
           <p style="margin:0;font-size:15px;font-weight:800;color:${n === finalPerClass ? "var(--green)" : n > finalPerClass ? "var(--red)" : "var(--ink)"};">${n} / ${finalPerClass} 선정${n > finalPerClass ? ` · ${n - finalPerClass}개 많아요` : ""}</p>
@@ -3128,18 +3155,28 @@ function renderAdminDashboard(ownerId) {
             <button type="button" class="btn btn-red" id="fc-clear" style="font-size:12px;padding:7px 10px;" ${n ? "" : "disabled"}>이 반 선정 해제</button>
           </div>
         </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+          ${tabBtn("own", `${esc(c)} 문제${borrowedN ? ` (끌어온 ${borrowedN}개 포함)` : ""}`)}
+          ${tabBtn("borrow", "다른 반 문제 끌어오기")}
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1.4fr 1.2fr;gap:6px;margin-bottom:8px;">
           <select class="input" id="fc-subject" style="padding:8px;font-size:12px;"><option value="">전체 과목</option>${subjects.map((x) => `<option value="${esc(x)}" ${f.subject === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
           <select class="input" id="fc-unit" style="padding:8px;font-size:12px;"><option value="">전체 단원</option>${unitOpts.map((o) => `<option value="${esc(o.value)}" ${f.unit === o.value ? "selected" : ""}>${esc(o.label)} (${o.n})</option>`).join("")}</select>
           <input class="input" id="fc-search" value="${esc(f.search)}" placeholder="문제·이름 검색 (Enter)" style="padding:8px;font-size:12px;">
         </div>
-        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">${list.length === all.length ? `승인된 문제 ${all.length}개` : `승인된 문제 ${all.length}개 중 ${list.length}개`}${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.</p>
+        <p style="font-size:12px;color:var(--ink-soft);margin:0 0 10px;">${mode === "borrow"
+          ? `다른 반의 승인된 문제 중 아직 아무 반도 고르지 않은 문제 ${list.length === all.length ? `${all.length}개` : `${all.length}개 중 ${list.length}개`}예요. ☆를 누르면 ${esc(c)} 몫으로 끌어와요 (${esc(c)} 선정 개수에 들어가요).`
+          : `${list.length === all.length ? `문제 ${all.length}개` : `문제 ${all.length}개 중 ${list.length}개`}${pending ? ` · 아직 승인 안 된 문제 ${pending}개는 '문제 관리'에서 승인하면 여기에 나와요` : ""}. ☆를 누르면 최종 선정돼요.`}</p>
         <div style="display:flex;flex-direction:column;gap:6px;max-height:min(60vh, 560px);overflow-y:auto;">
-          ${list.length ? list.slice(0, showAll ? list.length : 80).map((q) => `
-            <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid ${q.isFinalPick ? "var(--gold)" : "var(--line)"};background:${q.isFinalPick ? "var(--gold-soft)" : "#fff"};">
-              <button type="button" data-fp="${esc(q.id)}" title="${q.isFinalPick ? "선정 해제" : "최종 선정"}" style="flex-shrink:0;background:none;font-size:22px;line-height:1;color:${q.isFinalPick ? "var(--gold)" : "#B8C2B6"};padding:2px;">${q.isFinalPick ? "★" : "☆"}</button>
+          ${list.length ? list.slice(0, showAll ? list.length : 80).map((q) => { const mine = isFinal(q) && finalFor(q) === c; const other = isFinal(q) && finalFor(q) !== c; return `
+            <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid ${mine ? "var(--gold)" : "var(--line)"};background:${mine ? "var(--gold-soft)" : other ? "#F4F7F3" : "#fff"};">
+              <button type="button" data-fp="${esc(q.id)}" ${other ? "disabled" : ""} title="${other ? `${esc(finalFor(q))} 몫이에요` : mine ? "선정 해제" : mode === "borrow" ? `${esc(c)} 몫으로 끌어오기` : "최종 선정"}" style="flex-shrink:0;background:none;font-size:22px;line-height:1;color:${mine ? "var(--gold)" : "#B8C2B6"};padding:2px;${other ? "opacity:.4;" : ""}">${mine || other ? "★" : "☆"}</button>
               <div style="flex:1;min-width:0;">
                 <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--ink-soft);margin-bottom:2px;">
+                  ${(q.class || "반 없음") !== c ? `<b style="color:#3A5A86;">${esc(q.class || "반 없음")}</b>` : ""}
+                  ${isBorrowed(q) && finalFor(q) === c ? `<span style="background:#E3EAF3;color:#3A5A86;border-radius:99px;padding:0 6px;font-weight:800;">끌어옴</span>` : ""}
+                  ${isFinal(q) && finalFor(q) !== c ? `<span style="background:var(--gold-soft);color:var(--gold-deep);border-radius:99px;padding:0 6px;font-weight:800;">${esc(finalFor(q))} 몫으로 선정됨</span>` : ""}
+                  ${q.isFinalPick && !q.isApproved ? `<span style="background:var(--red-soft);color:var(--red);border-radius:99px;padding:0 6px;font-weight:800;">${q.studentEditedAt ? "학생이 고침 · 확인 필요" : "승인 취소됨"}</span>` : ""}
                   <span>${esc(q.number)}번 ${esc(q.name)}</span><span>· ${esc(subjectWithUnit(q))}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
                   ${similarMap.has(q.id) ? `<span class="sim-badge" style="margin:0;">비슷 ${similarMap.get(q.id).length}</span>` : ""}
                 </div>
@@ -3147,27 +3184,31 @@ function renderAdminDashboard(ownerId) {
                 <div style="font-size:12px;color:var(--green);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">정답: ${esc(isChoiceType(q.type) ? correctDetail(q) : q.answer)}</div>
               </div>
               <button type="button" class="btn btn-ghost" data-fview="${esc(q.id)}" style="flex-shrink:0;padding:5px 9px;font-size:11px;">보기</button>
-            </div>`).join("") : `<p style="font-size:13px;color:var(--ink-soft);margin:0;">이 반에는 승인된 문제가 아직 없어요.</p>`}
+            </div>`; }).join("") : `<p style="font-size:13px;color:var(--ink-soft);margin:0;">${mode === "borrow" ? "끌어올 수 있는 다른 반 문제가 없어요." : "이 반에는 승인된 문제가 아직 없어요. '다른 반 문제 끌어오기'에서 가져올 수 있어요."}</p>`}
           ${!showAll && list.length > 80 ? `<button type="button" class="btn btn-ghost" id="fc-more" style="font-size:12px;padding:8px;">나머지 ${list.length - 80}개 더 보기</button>` : ""}
         </div>`);
       const box = document.querySelector("#modal-back .modal-box"); if (box) box.style.maxWidth = "min(94vw, 720px)";
       body.querySelectorAll("[data-fp]").forEach((b) => b.onclick = async () => {
         const q = questions.find((x) => x.id === b.dataset.fp); if (!q) return;
         b.disabled = true;
-        await setFinalPick([q], !q.isFinalPick);
+        if (isFinal(q) && finalFor(q) === c) await setFinalPick([q], false);
+        else if (!q.isFinalPick) await setFinalPick([q], true, c);
         paint();
       });
       body.querySelectorAll("[data-fview]").forEach((b) => b.onclick = () => openQuestionModal(b.dataset.fview));
       const more = body.querySelector("#fc-more"); if (more) more.onclick = () => { showAll = true; paint(); };
+      body.querySelectorAll(".fc-mode").forEach((b) => b.onclick = () => { mode = b.dataset.mode; showAll = false; f.subject = ""; f.unit = ""; f.search = ""; paint(); });
       body.querySelector("#fc-subject").onchange = (e) => { f.subject = e.target.value; f.unit = ""; paint(); };
       body.querySelector("#fc-unit").onchange = (e) => { f.unit = e.target.value; paint(); };
       const se = body.querySelector("#fc-search");
       se.onchange = (e) => { f.search = e.target.value; paint(); };
       se.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); f.search = e.target.value; paint(); document.getElementById("fc-search")?.focus(); } };
       body.querySelector("#fc-fill").onclick = async () => {
-        const adds = fillCandidates(c);
+        const r = fillCandidates(c);
+        const adds = [...r.own, ...r.borrowed];
         if (!adds.length) { showNotice("채울 수 있는 승인된 문제가 없어요."); return; }
-        if (await setFinalPick(adds, true)) { showNotice(`${c}에 ${adds.length}개를 무작위로 골랐어요.`); paint(); }
+        if (r.borrowed.length && !window.confirm(`${c} 문제가 모자라서 다른 반 문제 ${r.borrowed.length}개를 끌어와 채울까요?\n(${c} 문제 ${r.own.length}개 + 다른 반 ${r.borrowed.length}개)`)) return;
+        if (await setFinalPick(adds, true, c)) { showNotice(`${c}에 ${adds.length}개를 무작위로 골랐어요.${r.borrowed.length ? ` (다른 반에서 ${r.borrowed.length}개)` : ""}`); paint(); }
       };
       body.querySelector("#fc-clear").onclick = async () => {
         if (!window.confirm(`${c}의 최종 선정 ${n}개를 모두 해제할까요?`)) return;
@@ -3567,7 +3608,7 @@ function renderAdminDashboard(ownerId) {
                 <td class="truncate q-row-click" data-open="${q.id}" title="눌러서 자세히 보기·수정">${similarMap.has(q.id) ? `<span class="sim-badge" title="비슷한 문제가 ${similarMap.get(q.id).length}개 있어요">비슷 ${similarMap.get(q.id).length}</span>` : ""}${esc(q.question)}</td>
                 <td class="truncate" style="max-width:160px;" title="${esc(isChoiceType(q.type) ? correctDetail(q) : [q.answer, ...acceptedList(q)].join(", "))}">${isChoiceType(q.type) ? `<b>${esc(correctText(q))}</b>${correctList(q).length > 1 ? ` <span style="font-size:12px;color:var(--ink-soft);">복수 정답</span>` : ""}` : `${esc(q.answer)}${acceptedList(q).length ? ` <span style="font-size:12px;color:var(--ink-soft);">외 ${acceptedList(q).length}개</span>` : ""}`}</td>
                 <td style="color:var(--ink-soft);font-size:12px;white-space:nowrap;">${createdAt}</td>
-                <td><span class="badge ${q.isApproved ? "approved" : "pending"}" ${!q.isApproved && q.isImported ? `style="background:#E3EAF3;color:#3A5A86;"` : ""}>${q.isApproved ? "승인" : q.isImported ? "연습용" : "미승인"}</span>${q.isFinalPick ? `<div style="font-size:11px;color:${q.isApproved ? "var(--gold-deep)" : "var(--red)"};font-weight:800;margin-top:3px;white-space:nowrap;">${q.isApproved ? "★ 최종 선정" : "★ 다시 승인 필요"}</div>` : ""}${q.isImported ? `<div style="font-size:11px;color:var(--ink-soft);margin-top:3px;white-space:nowrap;">가져옴</div>` : ""}${q.studentEditedAt && !q.isApproved ? `<div style="font-size:11px;color:var(--gold-deep);font-weight:700;margin-top:3px;white-space:nowrap;">학생이 고침</div>` : ""}${feedbacks[q.id] && !fbFixed(q) ? `<div style="font-size:11px;color:var(--red);font-weight:700;margin-top:3px;white-space:nowrap;">한마디 보냄</div>` : ""}</td>
+                <td><span class="badge ${q.isApproved ? "approved" : "pending"}" ${!q.isApproved && q.isImported ? `style="background:#E3EAF3;color:#3A5A86;"` : ""}>${q.isApproved ? "승인" : q.isImported ? "연습용" : "미승인"}</span>${q.isFinalPick ? `<div style="font-size:11px;color:var(--gold-deep);font-weight:800;margin-top:3px;white-space:nowrap;">★ ${esc(finalFor(q))} 골든벨${isBorrowed(q) ? " (끌어옴)" : ""}</div>` : ""}${q.isImported ? `<div style="font-size:11px;color:var(--ink-soft);margin-top:3px;white-space:nowrap;">가져옴</div>` : ""}${q.studentEditedAt && !q.isApproved ? `<div style="font-size:11px;color:var(--gold-deep);font-weight:700;margin-top:3px;white-space:nowrap;">학생이 고침</div>` : ""}${feedbacks[q.id] && !fbFixed(q) ? `<div style="font-size:11px;color:var(--red);font-weight:700;margin-top:3px;white-space:nowrap;">한마디 보냄</div>` : ""}</td>
                 <td>
                   <div style="display:flex;gap:6px;">
                     <button class="btn btn-ghost" data-open="${q.id}" style="padding:7px 10px;font-size:12px;white-space:nowrap;">보기·수정</button>
@@ -3606,7 +3647,12 @@ function renderAdminDashboard(ownerId) {
         await updateDoc(doc(db, COLLECTIONS.QUESTIONS, id), { isApproved: true });
         clearFeedback(id); // 승인하면 남겨 둔 한마디는 지움
       }
-      else if (action === "unapprove") await updateDoc(doc(db, COLLECTIONS.QUESTIONS, id), { isApproved: false, isFinalPick: false }); // 승인 취소하면 최종 선정도 풀림
+      else if (action === "unapprove") {
+        // 최종 선정된 문제면 골든벨 문제에서도 뺄지 따로 물어봄
+        const q = questions.find((x) => x.id === id);
+        const alsoDrop = q?.isFinalPick && window.confirm(`이 문제는 ${finalFor(q)} 골든벨 문제로 최종 선정돼 있어요.\n골든벨 문제에서도 뺄까요?\n\n[확인] 빼기   [취소] 골든벨 문제로 남겨 두기`);
+        await updateDoc(doc(db, COLLECTIONS.QUESTIONS, id), alsoDrop ? { isApproved: false, isFinalPick: false, finalClass: "" } : { isApproved: false });
+      }
       else {
         await clearFeedback(id);
         try { await deleteDoc(doc(db, COLLECTIONS.QUESTION_LOCKS, id)); } catch (e) {}
@@ -3877,12 +3923,13 @@ function renderAdminDashboard(ownerId) {
     const targets = getFilteredQuestions().filter((q) => q.isApproved);
     if (targets.length === 0) { showNotice("지금 조회 결과에는 승인된 문제가 없습니다."); return; }
     const finalN = targets.filter((q) => q.isFinalPick).length;
-    const scope = [filters.studentClass, filters.subject, filters.type, filters.search && `'${filters.search}' 검색`].filter(Boolean).join(", ");
-    if (!window.confirm(`${scope ? `[${scope}] ` : "[전체] "}조회된 문제 중 승인된 ${targets.length}개의 승인을 모두 취소할까요?${finalN ? `\n(최종 선정 ${finalN}개도 함께 풀려요)` : ""}`)) return;
+    const scope = [filters.studentClass, filters.subject, filters.unit && "단원", filters.type, filters.search && `'${filters.search}' 검색`].filter(Boolean).join(", ");
+    if (!window.confirm(`${scope ? `[${scope}] ` : "[전체] "}조회된 문제 중 승인된 ${targets.length}개의 승인을 모두 취소할까요?`)) return;
+    const dropFinal = finalN > 0 && window.confirm(`이 중 ${finalN}개는 골든벨 문제로 최종 선정돼 있어요.\n골든벨 문제에서도 뺄까요?\n\n[확인] 빼기   [취소] 골든벨 문제로 남겨 두기`);
     try {
       for (let i = 0; i < targets.length; i += 450) {
         const batch = writeBatch(db);
-        targets.slice(i, i + 450).forEach((q) => batch.update(doc(db, COLLECTIONS.QUESTIONS, q.id), { isApproved: false, isFinalPick: false }));
+        targets.slice(i, i + 450).forEach((q) => batch.update(doc(db, COLLECTIONS.QUESTIONS, q.id), dropFinal && q.isFinalPick ? { isApproved: false, isFinalPick: false, finalClass: "" } : { isApproved: false }));
         await batch.commit();
       }
       showNotice(`${targets.length}개 문제의 승인을 취소했습니다.`);
@@ -3979,6 +4026,16 @@ function renderAdminDashboard(ownerId) {
       document.getElementById("live-dot").style.display = "inline-flex";
       similarMap = findSimilar(questions);
       refreshUnitFilter();
+      // 이미 추첨해 둔 목록에서, 그사이 골든벨 문제에서 빠졌거나 삭제된 문제는 빼 줌
+      if (draw.result) {
+        const ok = (x) => { const q = questions.find((y) => y.id === x.id); return q && inDrawSource(q); };
+        const before = draw.result.picked.length + draw.result.revival.length;
+        draw.result.picked = draw.result.picked.filter(ok);
+        draw.result.revival = draw.result.revival.filter(ok);
+        if (draw.result.finalId && !draw.result.picked.some((q) => q.id === draw.result.finalId)) draw.result.finalId = null;
+        const removed = before - draw.result.picked.length - draw.result.revival.length;
+        if (removed > 0) { renderDrawResult(); showNotice(`추첨해 둔 목록에서 골든벨 문제에서 빠진 ${removed}개를 뺐어요.`); }
+      }
       renderStats(); renderTable(); refreshUnitScopeOptions(); renderToggle(); schedulePracticeSync(); renderFinalPanel();
     },
     (err) => { console.error("문제 목록 구독 오류:", err); loadErr = "문제 목록을 불러오는 중 오류가 발생했습니다."; loading = false; renderTable(); }
