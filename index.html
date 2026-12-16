@@ -520,6 +520,7 @@ const COLLECTIONS = {
   ADMIN_UIDS: "adminUids",       // 로그인 계정(uid) → 아이디 연결 (구글 로그인용)
   LINK_INVITES: "linkInvites",   // 다른 구글 계정을 같은 아이디에 합류시키는 1회용 연결 코드
   QUESTION_LOCKS: "questionLocks", // 선생님이 고친 문제 표시 + 고친 내용 (문서 ID = 문제 ID, 학생은 더 고칠 수 없음)
+  GB_SETS: "goldenbellSets",     // 선생님이 저장해 둔 골든벨 (문제 ID·설정만 저장, 선생님만 읽음)
   FEEDBACKS: "feedbacks",        // 선생님이 학생 문제에 남긴 한마디 (문서 ID = 문제 ID, 문제를 낸 학생만 ID를 앎)
 };
 // 학생 한 명을 구분하는 키 (반·번호·이름). 문서 ID에 '/'가 들어가지 않도록 인코딩
@@ -2311,7 +2312,7 @@ function renderAdminDashboard(ownerId) {
   let ensuringJoinCode = false;
 
   // 랜덤 추첨 패널 상태
-  const draw = { source: "approved", diffs: [], easyFirst: false, count: DEFAULT_QUESTION_COUNT, customCount: "", scope: "all", scopeValue: "", typeMode: "ratio", multiplePercent: 70, result: null, startSettings: { revealMode: "익명", timerSeconds: null, timerSound: "end", autoAdvanceOnTimeout: false, participants: "" } };
+  const draw = { revivalUnapproved: true, source: "approved", diffs: [], easyFirst: false, count: DEFAULT_QUESTION_COUNT, customCount: "", scope: "all", scopeValue: "", typeMode: "ratio", multiplePercent: 70, result: null, startSettings: { revealMode: "익명", timerSeconds: null, timerSound: "end", autoAdvanceOnTimeout: false, participants: "" } };
 
   app.innerHTML = `
     <div class="admin-wrap">
@@ -2373,6 +2374,7 @@ function renderAdminDashboard(ownerId) {
       </section>
 
       <section class="tab-panel" data-panel="draw">
+        <div id="saved-sets-panel"></div>
         <div id="final-panel"></div>
         <div id="draw-panel"></div>
       </section>
@@ -2986,6 +2988,99 @@ function renderAdminDashboard(ownerId) {
 
   /* ---- 랜덤 추첨 패널 ---- */
   // 승인된 문제에 실제로 들어 있는 '과목·단원' 조합 (추첨 범위용)
+  /* ---- 저장한 골든벨 (계정에 저장 → 강당 등 다른 컴퓨터에서 로그인해 바로 시작) ---- */
+  let savedSets = [];
+  // 진행 화면으로 넘길 데이터 만들기
+  function buildQuizData(picked, revival, finalId, settings) {
+    const n = Math.floor(Number(settings.participants));
+    const participants = n > 0 ? Math.min(n, 999) : null;
+    return {
+      practice: picked.some((q) => q.isImported) && !picked.some((q) => q.isApproved || q.isFinalPick),
+      questions: picked.map((q) => ({ ...q, isFinal: q.id === finalId })),
+      revival: revival.map((q) => ({ ...q })), revivalUsed: 0,
+      createdAt: new Date().toISOString(), settings: { ...settings }, participants, survivors: participants,
+    };
+  }
+  // 저장해 둔 문제 번호(ID)로 지금 문제 내용을 찾음 (그사이 고친 내용이 반영됨, 지운 문제는 빠짐)
+  function resolveSet(set) {
+    const byId = new Map(questions.map((q) => [q.id, q]));
+    const picked = (set.questionIds || []).map((id) => byId.get(id)).filter(Boolean);
+    const revival = (set.revivalIds || []).map((id) => byId.get(id)).filter(Boolean);
+    const missing = (set.questionIds || []).length - picked.length + (set.revivalIds || []).length - revival.length;
+    return { picked, revival, missing };
+  }
+  async function saveCurrentSet() {
+    const r = draw.result;
+    if (!r || !r.picked.length) return;
+    const d = new Date();
+    const defName = `${d.getMonth() + 1}월 ${d.getDate()}일 골든벨`;
+    const name = (window.prompt("저장할 이름을 적어 주세요. (강당에서 이 이름을 보고 고르면 돼요)", defName) || "").trim().slice(0, 40);
+    if (!name) return;
+    try {
+      await setDoc(doc(collection(db, COLLECTIONS.GB_SETS)), {
+        ownerId, name, source: draw.source,
+        questionIds: r.picked.map((q) => q.id), revivalIds: r.revival.map((q) => q.id), finalId: r.finalId || "",
+        settings: { ...draw.startSettings }, createdAt: serverTimestamp(),
+      });
+      showNotice(`'${name}'을(를) 저장했어요. 강당 컴퓨터에서 로그인하면 '저장한 골든벨'에서 바로 시작할 수 있어요.`);
+    } catch (err) {
+      console.error(err);
+      showNotice(err.code === "permission-denied" ? "저장하지 못했어요. Firestore 규칙에 goldenbellSets 부분을 추가했는지 확인해주세요." : "저장 중 오류가 발생했습니다.");
+    }
+  }
+  function renderSavedSets() {
+    const el = document.getElementById("saved-sets-panel");
+    if (!el) return;
+    if (!savedSets.length || loading) { el.innerHTML = ""; return; } // 문제 목록을 다 불러온 뒤에 보여 줌
+    el.innerHTML = `
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;border:2px solid var(--gold);">
+        <div>
+          <p style="font-weight:700;font-size:14px;margin:0 0 3px;">저장한 골든벨</p>
+          <p style="font-size:12px;color:var(--ink-soft);margin:0;">'바로 시작'을 누르면 준비 화면이 열려요. 거기서 '골든벨 시작!'만 누르면 됩니다.</p>
+        </div>
+        ${savedSets.map((st) => {
+          const { picked, revival, missing } = resolveSet(st);
+          const s = st.settings || {};
+          const when = st.createdAt?.toDate ? st.createdAt.toDate().toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+          return `
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--cream);border-radius:10px;padding:10px 12px;">
+            <div style="flex:1;min-width:200px;">
+              <div style="font-size:15px;font-weight:800;">${esc(st.name)}</div>
+              <div style="font-size:12px;color:var(--ink-soft);">${picked.length}문제${revival.length ? ` · 패자부활 ${revival.length}` : ""} · 타이머 ${s.timerSeconds ? `${s.timerSeconds}초` : "없음"}${s.participants ? ` · ${esc(s.participants)}명` : ""}${when ? ` · ${esc(when)} 저장` : ""}</div>
+              ${missing ? `<div style="font-size:12px;color:var(--red);font-weight:700;">그사이 지워진 문제 ${missing}개는 빼고 시작해요.</div>` : ""}
+            </div>
+            <button type="button" class="btn btn-gold" data-set-start="${esc(st.id)}" style="padding:10px 16px;font-size:14px;" ${picked.length ? "" : "disabled"}>바로 시작</button>
+            <button type="button" class="btn btn-ghost" data-set-load="${esc(st.id)}" style="padding:9px 12px;font-size:12px;background:#fff;">불러와서 고치기</button>
+            <button type="button" class="btn btn-red" data-set-del="${esc(st.id)}" style="padding:9px 12px;font-size:12px;">삭제</button>
+          </div>`;
+        }).join("")}
+      </div>`;
+    const find = (id) => savedSets.find((x) => x.id === id);
+    el.querySelectorAll("[data-set-start]").forEach((b) => b.onclick = () => {
+      const st = find(b.dataset.setStart); if (!st) return;
+      const { picked, revival } = resolveSet(st);
+      if (!picked.length) { showNotice("이 골든벨의 문제가 모두 지워졌어요."); return; }
+      saveSession(ACTIVE_QUIZ_KEY, buildQuizData(picked, revival, st.finalId, { ...draw.startSettings, ...(st.settings || {}) }));
+      location.hash = "/goldenbell";
+    });
+    el.querySelectorAll("[data-set-load]").forEach((b) => b.onclick = () => {
+      const st = find(b.dataset.setLoad); if (!st) return;
+      const { picked, revival } = resolveSet(st);
+      draw.source = st.source && DRAW_SOURCES[st.source] ? st.source : "approved";
+      draw.startSettings = { ...draw.startSettings, ...(st.settings || {}) };
+      draw.result = { picked, revival, requested: picked.length, shortage: false, finalId: picked.some((q) => q.id === st.finalId) ? st.finalId : null };
+      renderDrawPanel();
+      document.getElementById("draw-result-container")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      showNotice(`'${st.name}'을(를) 불러왔어요. 고친 뒤 다시 저장하거나 바로 시작하세요.`);
+    });
+    el.querySelectorAll("[data-set-del]").forEach((b) => b.onclick = async () => {
+      const st = find(b.dataset.setDel); if (!st) return;
+      if (!window.confirm(`'${st.name}'을(를) 지울까요? (문제는 지워지지 않아요)`)) return;
+      try { await deleteDoc(doc(db, COLLECTIONS.GB_SETS, st.id)); showNotice("저장한 골든벨을 지웠어요."); }
+      catch (err) { console.error(err); showNotice("지우는 중 오류가 발생했습니다."); }
+    });
+  }
+
   /* ---- 반별 최종 선정 ---- */
   let finalPerClass = 10;   // 반마다 최종으로 고를 문제 수 (settings.finalPerClass)
   // 표시할 반: 설정의 반 + 최종 선정 문제가 있는 다른 반(가져온 문제 등)
@@ -3379,6 +3474,14 @@ function renderAdminDashboard(ownerId) {
     if (draw.diffs.length) list = list.filter((q) => draw.diffs.includes(DIFFICULTIES.includes(q.difficulty) ? q.difficulty : "none"));
     return list;
   }
+  // 패자부활 문제 후보: 이번 골든벨에 안 나오는 문제 중에서 (최종 선정으로 준비해도 승인된 다른 문제에서 뽑음)
+  function revivalCandidates() {
+    const used = new Set([...draw.result.picked, ...draw.result.revival].map((q) => q.id));
+    return questions.filter((q) => !used.has(q.id) && (
+      draw.source === "imported" ? q.isImported
+      : draw.source === "both" ? (q.isApproved || q.isImported || (draw.revivalUnapproved && !q.isImported))
+      : (q.isApproved || (draw.revivalUnapproved && !q.isImported))));
+  }
   function unusedCandidates() {
     const used = new Set([...draw.result.picked, ...draw.result.revival].map((q) => q.id));
     return drawCandidates().filter((q) => !used.has(q.id));
@@ -3400,6 +3503,7 @@ function renderAdminDashboard(ownerId) {
         <div style="flex:1;min-width:0;">
           <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--ink-soft);margin-bottom:2px;">
             ${isFinal ? `<b style="color:var(--gold-deep);">★ 골든벨 문제</b>` : ""}
+            ${!q.isApproved && !q.isImported ? `<span style="background:var(--red-soft);color:var(--red);border-radius:99px;padding:0 6px;font-weight:800;">미승인</span>` : ""}
             <span>${esc(subjectWithUnit(q))}</span><span style="background:#E3E9E1;color:var(--board);border-radius:6px;padding:0 6px;font-weight:800;" title="교과서 쪽수">${q.page ? `${esc(q.page)}쪽` : "쪽 없음"}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
           </div>
           <div style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(q.question)}">${esc(q.question)}</div>
@@ -3423,6 +3527,7 @@ function renderAdminDashboard(ownerId) {
     const r = draw.result;
     const s = draw.startSettings;
     const left = unusedCandidates().length;
+    const revLeft = revivalCandidates().length;
     el.innerHTML = `
       <div class="fade-in" style="background:var(--gold-soft);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:8px;">
         <p style="font-weight:700;font-size:14px;margin:0;color:var(--gold-deep);">${r.picked.length}문항 (요청: ${r.requested}문항) · 남은 후보 ${left}개</p>
@@ -3441,9 +3546,13 @@ function renderAdminDashboard(ownerId) {
 
         <div style="background:#fff;border-radius:12px;padding:12px 14px;margin-top:4px;display:flex;flex-direction:column;gap:8px;">
           <p style="font-weight:700;font-size:13px;margin:0;color:var(--ink);">패자부활 문제 <span style="font-weight:600;color:var(--ink-soft);font-size:12px;">(선택)</span></p>
-          <p style="font-size:12px;color:var(--ink-soft);margin:0;line-height:1.5;">진행 화면의 '패자부활 문제' 버튼을 누르면 여기 준비한 문제가 나옵니다. 맞힌 탈락자를 되살릴 때 쓰세요. 쉬운 문제와 객관식·O/X를 먼저 뽑아요.</p>
+          <p style="font-size:12px;color:var(--ink-soft);margin:0;line-height:1.5;">진행 화면의 '패자부활 문제' 버튼을 누르면 여기 준비한 문제가 나옵니다. 맞힌 탈락자를 되살릴 때 쓰세요. 이번 골든벨에 나오지 않는 문제 중에서, 쉬운 문제와 객관식·O/X를 먼저 뽑아요. (최종 선정 문제로 준비해도 뽑을 수 있어요)</p>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink);">
+            <input type="checkbox" id="dr-rev-unapproved" ${draw.revivalUnapproved ? "checked" : ""} style="accent-color:var(--gold);width:15px;height:15px;">
+            승인 안 된 문제도 패자부활 후보에 넣기 (승인된 문제를 먼저 골라요)
+          </label>
           ${r.revival.length ? `<div style="display:flex;flex-direction:column;gap:6px;">${r.revival.map((q, i) => drawRowHTML(q, i, "revival")).join("")}</div>` : ""}
-          <button type="button" class="btn btn-ghost" id="dr-add-revival" style="padding:8px 12px;font-size:12px;align-self:flex-start;" ${left ? "" : "disabled"}>+ 패자부활 문제 뽑기</button>
+          <button type="button" class="btn btn-ghost" id="dr-add-revival" style="padding:8px 12px;font-size:12px;align-self:flex-start;" ${revLeft ? "" : "disabled"}>+ 패자부활 문제 뽑기 (후보 ${revLeft}개)</button>
         </div>
 
         ${r.picked.length === 0 ? "" : `
@@ -3478,6 +3587,7 @@ function renderAdminDashboard(ownerId) {
               <p style="font-size:12px;color:var(--ink-soft);margin:0 0 6px;">참가 학생 수 (선택) — 진행 화면에 '남은 학생 수'를 띄워요</p>
               <input id="pre-participants" class="input" type="number" min="1" max="999" placeholder="예: 26" value="${esc(s.participants)}" style="width:100%;padding:9px;">
             </div>
+            <button class="btn btn-dark" id="save-set-btn" style="width:100%;">이 골든벨 계정에 저장하기 (강당에서 바로 시작)</button>
             <button class="btn btn-gold" id="start-gb-btn" style="width:100%;">이 설정으로 골든벨 시작하기 (${r.picked.length}문항${r.revival.length ? ` + 패자부활 ${r.revival.length}` : ""})</button>
           </div>`}
       </div>`;
@@ -3493,7 +3603,7 @@ function renderAdminDashboard(ownerId) {
       else if (act === "remove") { arr.splice(i, 1); if (r.finalId === q.id) r.finalId = null; }
       else if (act === "final") { r.finalId = r.finalId === q.id ? null : q.id; orderPicked(); }
       else if (act === "swap") {
-        const cands = unusedCandidates();
+        const cands = b.dataset.k === "revival" ? revivalCandidates() : unusedCandidates();
         if (!cands.length) { showNotice("바꿀 수 있는 다른 문제가 없어요."); return; }
         const same = cands.filter((x) => x.type === q.type);
         const sameDiff = same.filter((x) => (x.difficulty || "") === (q.difficulty || ""));
@@ -3513,6 +3623,8 @@ function renderAdminDashboard(ownerId) {
       else r.picked.push(nq);
       orderPicked(); renderDrawResult();
     };
+    const ru = el.querySelector("#dr-rev-unapproved");
+    if (ru) ru.onchange = (e) => { draw.revivalUnapproved = e.target.checked; renderDrawResult(); };
     el.querySelector("#dr-easy-first").onchange = (e) => { draw.easyFirst = e.target.checked; orderPicked(); renderDrawResult(); };
     // 순서 섞기 (★ 골든벨 문제는 맨 끝 그대로, '쉬운 문제부터'를 켜 두었으면 같은 난이도 안에서만 섞임)
     const shuf = el.querySelector("#dr-shuffle");
@@ -3521,9 +3633,11 @@ function renderAdminDashboard(ownerId) {
     if (shufC) shufC.onclick = () => { r.picked = interleaveByClass(r.picked); orderPicked(); renderDrawResult(); showNotice("반이 번갈아 나오도록 섞었어요."); };
     const addRev = el.querySelector("#dr-add-revival");
     if (addRev) addRev.onclick = () => {
-      const cands = unusedCandidates();
-      if (!cands.length) return;
-      // 쉬운 문제 > 객관식·O/X > 나머지 순으로 고름
+      const all = revivalCandidates();
+      if (!all.length) return;
+      // 승인된 문제가 있으면 그중에서 먼저, 그다음 쉬운 문제 > 객관식·O/X > 나머지 순으로 고름
+      const appr = all.filter((x) => x.isApproved || x.isImported);
+      const cands = appr.length ? appr : all;
       const easy = cands.filter((x) => x.difficulty === "쉬움" && isChoiceType(x.type));
       const easy2 = cands.filter((x) => x.difficulty === "쉬움");
       const choice = cands.filter((x) => isChoiceType(x.type) && x.difficulty !== "어려움");
@@ -3552,13 +3666,11 @@ function renderAdminDashboard(ownerId) {
     if (participantsInput) participantsInput.oninput = (e) => { draw.startSettings.participants = e.target.value; };
     const startBtn = document.getElementById("start-gb-btn");
     if (startBtn) startBtn.onclick = () => {
-      const n = Math.floor(Number(draw.startSettings.participants));
-      const participants = n > 0 ? Math.min(n, 999) : null;
-      const quizQuestions = r.picked.map((q) => ({ ...q, isFinal: q.id === r.finalId }));
-      const quizData = { practice: draw.source !== "approved", questions: quizQuestions, revival: r.revival.map((q) => ({ ...q })), revivalUsed: 0, createdAt: new Date().toISOString(), settings: { ...draw.startSettings }, participants, survivors: participants };
-      saveSession(ACTIVE_QUIZ_KEY, quizData);
+      saveSession(ACTIVE_QUIZ_KEY, buildQuizData(r.picked, r.revival, r.finalId, draw.startSettings));
       location.hash = "/goldenbell";
     };
+    const saveSetBtn = document.getElementById("save-set-btn");
+    if (saveSetBtn) saveSetBtn.onclick = saveCurrentSet;
   }
 
   /* ---- 필터 + 테이블 ---- */
@@ -4033,12 +4145,14 @@ function renderAdminDashboard(ownerId) {
       document.getElementById("live-dot").style.display = "inline-flex";
       similarMap = findSimilar(questions);
       refreshUnitFilter();
+      renderSavedSets();
       // 이미 추첨해 둔 목록에서, 그사이 골든벨 문제에서 빠졌거나 삭제된 문제는 빼 줌
       if (draw.result) {
         const ok = (x) => { const q = questions.find((y) => y.id === x.id); return q && inDrawSource(q); };
         const before = draw.result.picked.length + draw.result.revival.length;
         draw.result.picked = draw.result.picked.filter(ok);
-        draw.result.revival = draw.result.revival.filter(ok);
+        const revOk = (x) => questions.some((y) => y.id === x.id); // 패자부활 문제는 지워진 것만 뺌
+        draw.result.revival = draw.result.revival.filter(revOk);
         if (draw.result.finalId && !draw.result.picked.some((q) => q.id === draw.result.finalId)) draw.result.finalId = null;
         const removed = before - draw.result.picked.length - draw.result.revival.length;
         if (removed > 0) { renderDrawResult(); showNotice(`추첨해 둔 목록에서 골든벨 문제에서 빠진 ${removed}개를 뺐어요.`); }
@@ -4060,6 +4174,18 @@ function renderAdminDashboard(ownerId) {
     (err) => console.warn("한마디 목록을 불러오지 못했어요 (Firestore 규칙에 feedbacks가 있는지 확인):", err)
   );
   registerCleanup(unsubFeedbacks);
+
+  // 저장한 골든벨 목록
+  const unsubSets = onSnapshot(
+    query(collection(db, COLLECTIONS.GB_SETS), where("ownerId", "==", ownerId)),
+    (snapshot) => {
+      savedSets = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => (b.createdAt?.toMillis?.() ?? Date.now()) - (a.createdAt?.toMillis?.() ?? Date.now()));
+      renderSavedSets();
+    },
+    (err) => console.warn("저장한 골든벨을 불러오지 못했어요 (Firestore 규칙에 goldenbellSets가 있는지 확인):", err)
+  );
+  registerCleanup(unsubSets);
 
   const unsubSettings = onSnapshot(
     doc(db, COLLECTIONS.SETTINGS, ownerId),
@@ -4551,17 +4677,10 @@ function renderGoldenBellPage() {
           </div>
           <div class="gate-bell gb-summary-bell">${BELL_SVG}</div>
           <h1 style="font-family:var(--font-display);font-weight:var(--display-weight);font-size:2.6em;margin:.1em 0 .2em;">${quizData.practice ? "연습 골든벨" : "골든벨"}</h1>
-          <p style="color:var(--gb-muted);margin:0 0 1.4em;font-size:1em;">${esc(subjects.join(" · "))}${classes.length > 1 ? ` · ${esc(classes.join(", "))}` : ""}</p>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(9em, 1fr));gap:.6em;max-width:min(1000px, 90vw);margin:0 auto 1.6em;">
-            ${chip("문제", `${questions.length}개`)}
-            ${chip("타이머", s.timerSeconds ? `${s.timerSeconds}초${(s.timerSound || "end") === "tick" ? " · 초침" : (s.timerSound === "off" ? " · 무음" : "")}` : "없음")}
-            ${quizData.participants ? chip("참가 학생", `${quizData.participants}명`) : ""}
-            ${rev ? chip("패자부활 문제", `${rev}개`) : ""}
-          </div>
+          <div style="height:1.6em;"></div>
           <button class="gb-reveal-btn" id="lobby-start" style="font-size:1.6em;padding:.6em 2.2em;background:var(--gold);color:#2A2208;">골든벨 시작!</button>
           <div style="margin-top:1em;"><button class="gb-text-btn" id="lobby-shuffle" style="font-size:.85em;padding:.6em 1.2em;">문제 순서 섞기</button></div>
-          ${lobbyShuffled ? `<p style="color:var(--gold);font-size:.8em;font-weight:700;margin:.5em 0 0;">문제 순서를 섞었어요${questions.some((q) => q.isFinal) ? " (★ 골든벨 문제는 맨 끝 그대로)" : ""}.</p>` : ""}
-          <p style="color:var(--gb-faint);font-size:.8em;margin:1em 0 0;">스페이스나 엔터를 눌러도 시작해요. 시작하면 3, 2, 1 뒤에 1번 문제가 나와요.</p>
+          ${lobbyShuffled ? `<p style="color:var(--gold);font-size:.8em;font-weight:700;margin:.5em 0 0;">문제 순서를 섞었어요.</p>` : ""}
           <p style="margin:1.4em 0 0;"><a href="#/admin" style="color:var(--gb-muted);font-size:.85em;text-decoration:underline;">관리자 화면으로 돌아가기</a></p>
         </div>
       </div>`;
