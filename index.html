@@ -3177,7 +3177,7 @@ function renderAdminDashboard(ownerId) {
                   ${isBorrowed(q) && finalFor(q) === c ? `<span style="background:#E3EAF3;color:#3A5A86;border-radius:99px;padding:0 6px;font-weight:800;">끌어옴</span>` : ""}
                   ${isFinal(q) && finalFor(q) !== c ? `<span style="background:var(--gold-soft);color:var(--gold-deep);border-radius:99px;padding:0 6px;font-weight:800;">${esc(finalFor(q))} 몫으로 선정됨</span>` : ""}
                   ${q.isFinalPick && !q.isApproved ? `<span style="background:var(--red-soft);color:var(--red);border-radius:99px;padding:0 6px;font-weight:800;">${q.studentEditedAt ? "학생이 고침 · 확인 필요" : "승인 취소됨"}</span>` : ""}
-                  <span>${esc(q.number)}번 ${esc(q.name)}</span><span>· ${esc(subjectWithUnit(q))}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
+                  <span>${esc(q.number)}번 ${esc(q.name)}</span><span>· ${esc(subjectWithUnit(q))}</span><span style="background:#E3E9E1;color:var(--board);border-radius:6px;padding:0 6px;font-weight:800;" title="교과서 쪽수">${q.page ? `${esc(q.page)}쪽` : "쪽 없음"}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
                   ${similarMap.has(q.id) ? `<span class="sim-badge" style="margin:0;">비슷 ${similarMap.get(q.id).length}</span>` : ""}
                 </div>
                 <div style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(q.question)}">${esc(q.question)}</div>
@@ -3400,7 +3400,7 @@ function renderAdminDashboard(ownerId) {
         <div style="flex:1;min-width:0;">
           <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--ink-soft);margin-bottom:2px;">
             ${isFinal ? `<b style="color:var(--gold-deep);">★ 골든벨 문제</b>` : ""}
-            <span>${esc(subjectWithUnit(q))}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
+            <span>${esc(subjectWithUnit(q))}</span><span style="background:#E3E9E1;color:var(--board);border-radius:6px;padding:0 6px;font-weight:800;" title="교과서 쪽수">${q.page ? `${esc(q.page)}쪽` : "쪽 없음"}</span><span>· ${esc(q.type)}</span>${diffBadge(q.difficulty)}
           </div>
           <div style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(q.question)}">${esc(q.question)}</div>
           <div style="font-size:12px;color:var(--green);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">정답: ${esc(ans)}</div>
